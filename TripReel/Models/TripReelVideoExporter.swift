@@ -1101,8 +1101,8 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
     ) async throws {
         let outputSize = Self.outputSize(for: request.quality)
         let gpu: MetalFrames?
-        if renderMode == .automatic && request.quality == .hd {
-            let gate = await MainActor.run { ExportForegroundGate() }
+        if renderMode != .cpu && request.quality == .hd {
+            let gate = await MainActor.run { ExportForegroundGate(mode: renderMode) }
             gpu = MetalFrames(gate: gate, size: outputSize)
         } else {
             gpu = nil
@@ -3053,7 +3053,15 @@ private final class ExportForegroundGate: @unchecked Sendable {
     private var allowed = true
     private var token: NSObjectProtocol?
 
-    @MainActor init() {
+    @MainActor init(mode: ExportRenderMode) {
+        #if targetEnvironment(simulator) && DEBUG
+        // Hosted XCTest can run without an active application scene. Only the
+        // explicitly selected simulator benchmark can use the host GPU here.
+        if mode == .simulatorBenchmark {
+            ExportProgressWatchdog.logger.info("Benchmark simulator state: \(UIApplication.shared.applicationState.rawValue)")
+            return
+        }
+        #endif
         token = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in self?.close() }
@@ -3070,6 +3078,9 @@ private final class ExportForegroundGate: @unchecked Sendable {
 
 enum ExportRenderMode: Sendable {
     case automatic, cpu
+    #if targetEnvironment(simulator) && DEBUG
+    case simulatorBenchmark
+    #endif
 }
 
 extension TripReelVideoExporter {
@@ -3087,8 +3098,16 @@ extension TripReelVideoExporter {
         private var cachedSize = CGSize.zero
 
         init?(gate: ExportForegroundGate, size: CGSize) {
-            guard gate.isOpen, let device = MTLCreateSystemDefaultDevice(),
-                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            guard gate.isOpen else {
+                ExportProgressWatchdog.logger.info("CPU export: app not active")
+                return nil
+            }
+            guard let device = MTLCreateSystemDefaultDevice(),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else {
+                ExportProgressWatchdog.logger.info("CPU export: Metal or sRGB unavailable")
+                return nil
+            }
+            ExportProgressWatchdog.logger.info("Metal export device: \(device.name, privacy: .public)")
             self.gate = gate
             self.space = space
             self.bounds = CGRect(origin: .zero, size: size)

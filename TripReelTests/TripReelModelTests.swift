@@ -595,7 +595,11 @@ final class TripReelModelTests: XCTestCase {
         )
         #if targetEnvironment(simulator)
         let platform = "simulator"
+        #if DEBUG
+        let order: [ExportRenderMode] = [.cpu, .simulatorBenchmark]
+        #else
         let order: [ExportRenderMode] = [.cpu, .automatic]
+        #endif
         #else
         let platform = "device"
         let order: [ExportRenderMode] = [.cpu, .automatic, .automatic, .cpu]
