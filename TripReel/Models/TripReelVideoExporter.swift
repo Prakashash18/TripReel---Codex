@@ -1985,7 +1985,7 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         }
         for clip in originalSound.sorted(by: { $0.start < $1.start }) {
             let end = CMTimeRangeGetEnd(clip)
-            guard clip.start < duration, end > .zero, end > clip.start else { continue }
+            guard (clip.start < duration), (end > .zero), (end > clip.start) else { continue }
             hold(until: CMTimeMinimum(fadeStart, clip.start), level: normal)
             hold(until: CMTimeMinimum(fadeStart, end), level: quiet)
             if end > fadeStart { finalLevel = quiet }
