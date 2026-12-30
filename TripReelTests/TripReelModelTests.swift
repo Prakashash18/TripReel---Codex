@@ -515,6 +515,31 @@ final class TripReelModelTests: XCTestCase {
         XCTAssertEqual(exporter.prefetchedItemCount, 0)
     }
 
+    func testOriginalSoundAndEndingFadeNeverOverlap() throws {
+        func time(_ value: Int64) -> CMTime { CMTime(value: value, timescale: 600) }
+        func clip(_ start: Int64, _ end: Int64) -> CMTimeRange {
+            CMTimeRange(start: time(start), end: time(end))
+        }
+        let examples: [[CMTimeRange]] = [
+            [], [clip(0, 600)], [clip(0, 600), clip(600, 7800)],
+            [clip(6600, 7800)], [clip(7200, 7799)], [clip(7000, 8000), clip(0, 7100)]
+        ]
+        for (index, ranges) in examples.enumerated() {
+            let plan = TripReelVideoExporter.bedVolumePlan(
+                duration: time(7800), originalSound: ranges, normal: 0.68, quiet: 0.24)
+            var cursor = CMTime.zero
+            for step in plan {
+                XCTAssertEqual(CMTimeCompare(step.range.start, cursor), 0)
+                XCTAssertTrue(step.range.duration > .zero)
+                cursor = CMTimeRangeGetEnd(step.range)
+            }
+            XCTAssertEqual(CMTimeCompare(cursor, time(7800)), 0)
+            let last = try XCTUnwrap(plan.last)
+            XCTAssertEqual(last.end, 0)
+            XCTAssertEqual(last.start, index < 2 ? 0.68 : 0.24)
+        }
+    }
+
     func testFilmEstimateUsesOnlyFreshPictureWork() {
         var clock = FilmExportEstimate()
         clock.observe(.init(fraction: 0.28, phase: .rendering), now: 100)

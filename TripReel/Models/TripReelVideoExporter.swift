@@ -1960,6 +1960,44 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         }.cgImage
     }
 
+    struct BedVolume {
+        let range: CMTimeRange
+        let start: Float
+        let end: Float
+    }
+
+    /// AVFoundation raises an Objective-C exception if a volume change lands
+    /// inside another ramp. Put the quiet intervals and final fade on a single
+    /// ordered timeline. Keep the music quiet if a clip intersects the fade.
+    static func bedVolumePlan(duration: CMTime, originalSound: [CMTimeRange],
+                              normal: Float, quiet: Float) -> [BedVolume] {
+        guard duration.isNumeric, duration > .zero else { return [] }
+        let fade = CMTimeMinimum(CMTime(value: 660, timescale: 600),
+                                 CMTimeMultiplyByFloat64(duration, multiplier: 0.18))
+        let fadeStart = CMTimeSubtract(duration, fade)
+        var result: [BedVolume] = []
+        var cursor = CMTime.zero
+        var finalLevel = normal
+        func hold(until end: CMTime, level: Float) {
+            guard end > cursor else { return }
+            result.append(BedVolume(range: CMTimeRange(start: cursor, end: end), start: level, end: level))
+            cursor = end
+        }
+        for clip in originalSound.sorted(by: { $0.start < $1.start }) {
+            let end = CMTimeRangeGetEnd(clip)
+            guard clip.start < duration, end > .zero, end > clip.start else { continue }
+            hold(until: CMTimeMinimum(fadeStart, clip.start), level: normal)
+            hold(until: CMTimeMinimum(fadeStart, end), level: quiet)
+            if end > fadeStart { finalLevel = quiet }
+        }
+        hold(until: fadeStart, level: normal)
+        if fade > .zero {
+            result.append(BedVolume(range: CMTimeRange(start: fadeStart, duration: fade),
+                                    start: finalLevel, end: 0))
+        }
+        return result
+    }
+
     private func addAudio(
         soundtrackURL: URL?,
         toVideoAt videoURL: URL,
@@ -1979,6 +2017,7 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
 
         var mixParameters: [AVAudioMixInputParameters] = []
         var hasMixedAudio = false
+        var originalSound: [CMTimeRange] = []
         var soundtrackParameters: AVMutableAudioMixInputParameters?
         if let soundtrackURL {
             let audioAsset = AVURLAsset(url: soundtrackURL)
@@ -2005,7 +2044,6 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                 cursor = CMTimeAdd(cursor, segmentDuration)
             }
             let parameters = AVMutableAudioMixInputParameters(track: audioTrack)
-            parameters.setVolume(0.68, at: .zero)
             soundtrackParameters = parameters
             mixParameters.append(parameters)
             hasMixedAudio = true
@@ -2037,7 +2075,6 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                 cursor = CMTimeAdd(cursor, segmentDuration)
             }
             let parameters = AVMutableAudioMixInputParameters(track: atmosphereTrack)
-            parameters.setVolume(0.12, at: .zero)
             atmosphereParameters = parameters
             mixParameters.append(parameters)
             hasMixedAudio = true
@@ -2048,7 +2085,6 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
             preferredTrackID: kCMPersistentTrackID_Invalid
         ) {
             let sourceParameters = AVMutableAudioMixInputParameters(track: sourceTrack)
-            sourceParameters.setVolume(0, at: .zero)
             var hasSourceAudio = false
             var cursor = CMTime.zero
             for item in MontageTimelineBuilder.make(
@@ -2059,7 +2095,9 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                 let itemDurationSeconds = item.duration(
                     defaultPhotoDuration: request.secondsPerPhoto
                 )
-                let itemDuration = CMTime(seconds: itemDurationSeconds, preferredTimescale: 600)
+                // Advance by the same integral frame count used by the picture renderer.
+                let frames = max(1, Int(ceil(itemDurationSeconds * Double(frameRate))))
+                let itemDuration = CMTime(value: CMTimeValue(frames), timescale: frameRate)
                 defer { cursor = CMTimeAdd(cursor, itemDuration) }
                 guard case let .photo(photo) = item,
                       photo.isVideo,
@@ -2087,11 +2125,13 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                     continue
                 }
                 hasSourceAudio = true
+                originalSound.append(CMTimeRange(start: cursor, duration: clipDuration))
 
                 let fadeDuration = CMTimeMinimum(
                     CMTime(seconds: 0.12, preferredTimescale: 600),
                     CMTimeMultiplyByFloat64(clipDuration, multiplier: 0.25)
                 )
+                guard fadeDuration > .zero else { continue }
                 sourceParameters.setVolumeRamp(
                     fromStartVolume: 0,
                     toEndVolume: 0.92,
@@ -2103,14 +2143,6 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                     toEndVolume: 0,
                     timeRange: CMTimeRange(start: fadeOutStart, duration: fadeDuration)
                 )
-                if let soundtrackParameters {
-                    soundtrackParameters.setVolume(0.24, at: cursor)
-                    soundtrackParameters.setVolume(0.68, at: CMTimeAdd(cursor, clipDuration))
-                }
-                if let atmosphereParameters {
-                    atmosphereParameters.setVolume(0.04, at: cursor)
-                    atmosphereParameters.setVolume(0.12, at: CMTimeAdd(cursor, clipDuration))
-                }
             }
             if hasSourceAudio {
                 mixParameters.append(sourceParameters)
@@ -2118,35 +2150,15 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
             }
         }
 
-        if let soundtrackParameters {
-            let fadeDuration = CMTimeMinimum(
-                CMTime(seconds: 1.1, preferredTimescale: 600),
-                CMTimeMultiplyByFloat64(videoDuration, multiplier: 0.18)
-            )
-            if fadeDuration > .zero {
-                let fadeStart = CMTimeSubtract(videoDuration, fadeDuration)
-                soundtrackParameters.setVolumeRamp(
-                    fromStartVolume: 0.68,
-                    toEndVolume: 0,
-                    timeRange: CMTimeRange(start: fadeStart, duration: fadeDuration)
-                )
+        func applyVolumes(_ parameters: AVMutableAudioMixInputParameters?, normal: Float, quiet: Float) {
+            guard let parameters else { return }
+            for part in Self.bedVolumePlan(duration: videoDuration, originalSound: originalSound,
+                                           normal: normal, quiet: quiet) {
+                parameters.setVolumeRamp(fromStartVolume: part.start, toEndVolume: part.end, timeRange: part.range)
             }
         }
-
-        if let atmosphereParameters {
-            let fadeDuration = CMTimeMinimum(
-                CMTime(seconds: 1.1, preferredTimescale: 600),
-                CMTimeMultiplyByFloat64(videoDuration, multiplier: 0.18)
-            )
-            if fadeDuration > .zero {
-                let fadeStart = CMTimeSubtract(videoDuration, fadeDuration)
-                atmosphereParameters.setVolumeRamp(
-                    fromStartVolume: 0.12,
-                    toEndVolume: 0,
-                    timeRange: CMTimeRange(start: fadeStart, duration: fadeDuration)
-                )
-            }
-        }
+        applyVolumes(soundtrackParameters, normal: 0.68, quiet: 0.24)
+        applyVolumes(atmosphereParameters, normal: 0.12, quiet: 0.04)
 
         guard hasMixedAudio else {
             try FileManager.default.copyItem(at: videoURL, to: outputURL)
