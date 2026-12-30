@@ -92,7 +92,7 @@ final class BackgroundExportSupport {
                     }
                     let request = BGContinuedProcessingTaskRequest(
                         identifier: identifier,
-                        title: "Rendering your memory",
+                        title: "Making your film",
                         subtitle: "Preparing your video"
                     )
                     request.strategy = .fail
@@ -139,7 +139,7 @@ final class BackgroundExportSupport {
         return false
     }
 
-    func updateProgress(_ fraction: Double) {
+    func updateProgress(_ fraction: Double, detail: String? = nil) {
         guard #available(iOS 26.0, *),
               let activeTask = activeTask as? BGContinuedProcessingTask else { return }
         let percent = Int(max(0, min(1, fraction)) * 100)
@@ -148,7 +148,7 @@ final class BackgroundExportSupport {
         activeTask.progress.completedUnitCount = max(activeTask.progress.completedUnitCount, Int64(max(0, min(1, fraction)) * 1000))
         guard percent != lastTitlePercent else { return }
         lastTitlePercent = percent
-        activeTask.updateTitle("Rendering your memory", subtitle: "\(percent)% complete")
+        activeTask.updateTitle("Making your film", subtitle: detail ?? "\(percent)% complete")
         if percent != lastReportedPercent, percent.isMultiple(of: 10) {
             lastReportedPercent = percent
             record("continued-task-progress \(percent)")

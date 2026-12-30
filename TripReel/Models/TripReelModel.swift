@@ -2341,6 +2341,51 @@ private struct AICutCandidate: Sendable {
     let localSelection: CloudPhotoLocalSelection
 }
 
+/// Use only new picture work for the estimate. iCloud speed and old checkpoints
+/// don't predict the cost of drawing a frame. Don't promise an exact finish time.
+struct FilmExportEstimate {
+    private var sample: (time: Double, fraction: Double)?
+    private var speed: Double?
+    private(set) var text: String?
+
+    mutating func observe(_ progress: TripReelVideoExportProgress, now: Double) {
+        guard case .rendering = progress.phase, progress.fraction < 0.9 else {
+            self = Self()
+            return
+        }
+        let fraction = progress.fraction
+        guard let last = sample else {
+            sample = (now, fraction)
+            return
+        }
+        let seconds = now - last.time
+        guard seconds >= 2, fraction > last.fraction else { return }
+        sample = (now, fraction)
+        guard seconds < 20 else {
+            speed = nil
+            text = nil
+            return
+        }
+        let rate = (fraction - last.fraction) / seconds
+        let smoothed = speed.map { $0 * 0.7 + rate * 0.3 } ?? rate
+        speed = smoothed
+        // The last tenth of the progress bar allows for assembly and audio.
+        let remaining = (1 - fraction) / smoothed
+        guard remaining.isFinite, remaining < 3600 else {
+            text = nil
+            return
+        }
+        if remaining < 15 {
+            text = "Less than 15 seconds left"
+        } else if remaining <= 50.0001 {
+            text = "About \(Int(ceil(remaining / 10 - 0.000001)) * 10) seconds left"
+        } else {
+            let minutes = max(1, Int((remaining / 60).rounded()))
+            text = minutes == 1 ? "About 1 minute left" : "About \(minutes) minutes left"
+        }
+    }
+}
+
 @MainActor
 final class TripReelModel: ObservableObject {
     @Published var screen: AppScreen = .welcome
@@ -2361,6 +2406,7 @@ final class TripReelModel: ObservableObject {
     @Published var pace: Double = 0.46
     @Published var showCutHint = true
     @Published var renderProgress = 0.0
+    private var timeEstimate = FilmExportEstimate()
     @Published var titleCards: Set<TitleCardKind> = [.opening]
     @Published private(set) var titleDrafts: [TitleCardKind: TitleCardDraft] = [:]
     @Published private(set) var textOverlays: [MontageTextOverlay] = []
@@ -2920,37 +2966,28 @@ final class TripReelModel: ObservableObject {
 
     var exportProgressTitle: String {
         if let paused = exportPausedPercent { return "Paused at \(paused)%" }
-        if let resumed = exportResumedFromPercent, renderProgress < 0.995 {
-            if case .preparingPhotos = exportProgressPhase { return "Picking up at \(resumed)%" }
-        }
         switch exportProgressPhase {
-        case .preparingPhotos:
-            return "Gathering full-quality moments"
-        case .rendering:
-            return "Rendering"
-        case .addingSoundtrack:
-            return "Adding your soundtrack"
-        case .finalizing:
-            return "Finishing your film"
+        case .preparingPhotos: return exportResumedFromPercent == nil ? "Getting your photos and videos" : "Picking up where you left off"
+        case .rendering: return renderProgress >= 0.90 ? "Putting it all together" : "Making your film"
+        case .addingSoundtrack: return "Adding sound"
+        case .finalizing: return "Saving your film"
         }
     }
 
     var exportProgressDetail: String {
-        if exportPausedPercent != nil { return "Saved · continues when you open Memories" }
+        if exportPausedPercent != nil { return "Your progress is saved" }
+        let percent = min(99, Int(renderProgress * 100))
         switch exportProgressPhase {
-        case let .preparingPhotos(ready, total, currentLabel, downloadProgress):
-            let count = "\(ready) of \(total) ready"
-            guard let currentLabel else { return count }
+        case let .preparingPhotos(ready, total, _, downloadProgress):
             if let downloadProgress {
-                return "\(count) · iCloud \(Int(downloadProgress * 100))%"
+                return "Downloading from iCloud · \(Int(downloadProgress * 100))%"
             }
-            return "\(count) · \(currentLabel)"
+            return "\(ready) of \(total) ready"
         case .rendering:
-            return "\(Int(renderProgress * 100))% · full-resolution video"
-        case .addingSoundtrack:
-            return "Picture complete · mixing audio"
-        case .finalizing:
-            return "Saving the finished file"
+            if renderProgress >= 0.90 { return "\(percent)% complete" }
+            return "\(percent)% · \(timeEstimate.text ?? "Estimating time left…")"
+        case .addingSoundtrack: return "\(percent)% complete"
+        case .finalizing: return "Almost done"
         }
     }
 
@@ -6001,6 +6038,7 @@ final class TripReelModel: ObservableObject {
         exportedVideoURL = nil
         exportShareLinkURL = nil
         exportCanFinishInBackground = false
+        timeEstimate = FilmExportEstimate()
         if !resuming { renderProgress = 0 }
         exportErrorMessage = nil
         exportErrorTitle = "Export couldn't finish"
@@ -6088,9 +6126,11 @@ final class TripReelModel: ObservableObject {
                     try await exporter.export(request) { [weak self] progress in
                         Task { @MainActor [weak self] in
                             guard let self, self.exportGeneration == generation else { return }
+                            guard self.screen == .rendering, self.exportPausedPercent == nil else { return }
+                            self.timeEstimate.observe(progress, now: ProcessInfo.processInfo.systemUptime)
                             self.renderProgress = max(self.renderProgress, progress.fraction)
                             self.exportProgressPhase = progress.phase
-                            background.updateProgress(progress.fraction)
+                            background.updateProgress(min(0.99, self.renderProgress), detail: self.exportProgressDetail)
                         }
                     }
                 }

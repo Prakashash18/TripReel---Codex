@@ -1,4 +1,5 @@
 import AVFoundation
+import Metal
 import CoreVideo
 import Photos
 import UIKit
@@ -512,6 +513,138 @@ final class TripReelModelTests: XCTestCase {
         exporter.discardPrefetchedOriginals()
         XCTAssertFalse(FileManager.default.fileExists(atPath: prefetchDirectory.path))
         XCTAssertEqual(exporter.prefetchedItemCount, 0)
+    }
+
+    func testFilmEstimateUsesOnlyFreshPictureWork() {
+        var clock = FilmExportEstimate()
+        clock.observe(.init(fraction: 0.28, phase: .rendering), now: 100)
+        XCTAssertNil(clock.text)
+        clock.observe(.init(fraction: 0.40, phase: .rendering), now: 112)
+        XCTAssertEqual(clock.text, "About 1 minute left")
+        clock.observe(.init(fraction: 0.45, phase: .rendering), now: 140)
+        XCTAssertNil(clock.text)
+        clock.observe(.init(fraction: 0.50, phase: .rendering), now: 145)
+        XCTAssertEqual(clock.text, "About 50 seconds left")
+        clock.observe(.init(fraction: 0.91, phase: .addingSoundtrack), now: 147)
+        XCTAssertNil(clock.text)
+        clock.observe(.init(fraction: 0.76, phase: .rendering), now: 300)
+        XCTAssertNil(clock.text)
+    }
+
+    /// End-to-end 1080p/30 benchmark. Includes decode, two segments, a title,
+    /// an animated overlay, original clip sound, music, atmosphere and final mux.
+    func test1080pCPUAndMetalExportBenchmark() async throws {
+        executionTimeAllowance = 600
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var photos = try makeColoredPhotos(count: 5, in: root)
+        let music = try XCTUnwrap(Bundle.main.url(forResource: "wanderlust", withExtension: "m4a"))
+        let atmosphere = try XCTUnwrap(Bundle.main.url(forResource: "city-day", withExtension: "m4a")
+            ?? Bundle.main.url(forResource: "city-day", withExtension: "m4a", subdirectory: "Atmospheres"))
+        let seed = TripReelVideoExportRequest(
+            photos: [photos[0]], titleCards: [], textOverlays: [], secondsPerPhoto: 2,
+            look: .story, motionIntensity: .gentle, quality: .hd, soundtrackURL: music, atmosphereURL: nil
+        )
+        let builder = TripReelVideoExporter(renderMode: .cpu, checkpoints: RenderCheckpointStore(
+            baseDirectory: root.appendingPathComponent("source")))
+        let clip = try await Task.detached { try await builder.export(seed) { _ in } }.value
+        defer { try? FileManager.default.removeItem(at: clip) }
+        photos[1].frameStyle = .portraitMatte
+        photos[2].frameStyle = .cinematic
+        photos[3].frameStyle = .postcard
+        photos[4].motionStyle = .panLeft
+        photos[4].cropOffsetY = 0.1
+        photos.append(ReelPhoto(
+            id: "clip", source: .imported(clip.path), label: "Video", time: "", isSimilar: false,
+            pixelWidth: 1080, pixelHeight: 1920, frameStyle: .fullBleed, motionStyle: .zoomIn,
+            durationSeconds: 2, mediaKind: .video, sourceDurationSeconds: 2, hasOriginalAudio: true
+        ))
+        let request = TripReelVideoExportRequest(
+            photos: photos,
+            titleCards: [MontageTitleCard(kind: .opening, title: "Weekend", subtitle: "", style: .clean, duration: 1)],
+            textOverlays: [MontageTextOverlay(id: "caption", photoID: photos[0].id, text: "On the road",
+                                             style: .bold, placement: .bottom, animation: .rise)],
+            secondsPerPhoto: 2, look: .story, motionIntensity: .gentle, quality: .hd,
+            soundtrackURL: music, atmosphereURL: atmosphere
+        )
+        #if targetEnvironment(simulator)
+        let platform = "simulator"
+        let order: [ExportRenderMode] = [.cpu, .automatic]
+        #else
+        let platform = "device"
+        let order: [ExportRenderMode] = [.cpu, .automatic, .automatic, .cpu]
+        #endif
+        var cpu: [Double] = []
+        var metal: [Double] = []
+        var outputs: [URL] = []
+        defer { for url in outputs { try? FileManager.default.removeItem(at: url) } }
+        for (run, mode) in order.enumerated() {
+            let exporter = TripReelVideoExporter(renderMode: mode, checkpoints: RenderCheckpointStore(
+                baseDirectory: root.appendingPathComponent("run-\(run)")))
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = try await Task.detached { try await exporter.export(request) { _ in } }.value
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            outputs.append(result)
+            let accelerated = exporter.renderedMetalFrameCount
+            let label = mode == .cpu ? "CPU" : (accelerated > 0 ? "Metal hybrid" : "CPU fallback")
+            let line = "MemoriesBench \(platform) \(label) seconds=\(elapsed) fps=\(390 / elapsed) metalFrames=\(accelerated)/390"
+            print(line)
+            let record = XCTAttachment(string: line)
+            record.lifetime = .keepAlways
+            add(record)
+            XCTAssertGreaterThan(exporter.renderedSegmentCount, 1)
+            if mode == .cpu {
+                XCTAssertEqual(accelerated, 0)
+                cpu.append(elapsed)
+            } else if accelerated > 0 {
+                XCTAssertGreaterThan(accelerated, 200, "Unexpected GPU fallback during the benchmark")
+                metal.append(elapsed)
+            }
+            let asset = AVURLAsset(url: result)
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let track = try XCTUnwrap(tracks.first)
+            let size = try await track.load(.naturalSize)
+            let rate = try await track.load(.nominalFrameRate)
+            let duration = try await asset.load(.duration)
+            let sound = try await asset.loadTracks(withMediaType: .audio)
+            XCTAssertFalse(sound.isEmpty)
+            XCTAssertEqual(size, CGSize(width: 1080, height: 1920))
+            XCTAssertEqual(rate, 30, accuracy: 0.01)
+            XCTAssertEqual(duration.seconds, 13, accuracy: 0.1)
+            let reader = try AVAssetReader(asset: asset)
+            let stream = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            ])
+            reader.add(stream)
+            XCTAssertTrue(reader.startReading())
+            var count = 0
+            while autoreleasepool(invoking: { stream.copyNextSampleBuffer() != nil }) { count += 1 }
+            XCTAssertEqual(reader.status, .completed)
+            XCTAssertEqual(count, 390)
+        }
+        if metal.isEmpty && MTLCreateSystemDefaultDevice() == nil {
+            throw XCTSkip("CPU results recorded. This runner has no Metal device.")
+        }
+        guard metal.count == cpu.count else { return XCTFail("Metal unavailable or failed. Do not report a speedup.") }
+        let a = AVAssetImageGenerator(asset: AVURLAsset(url: outputs[0]))
+        let b = AVAssetImageGenerator(asset: AVURLAsset(url: outputs[1]))
+        for generator in [a, b] {
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        }
+        for frame: Int64 in [10, 33, 68, 118, 181, 250, 310, 330, 365, 388] {
+            let time = CMTime(value: frame, timescale: 30)
+            let reference = try await a.image(at: time)
+            let candidate = try await b.image(at: time)
+            XCTAssertLessThan(meanDifference(reference.image, candidate.image), 6.0, "Frame \(frame) changed")
+        }
+        let ratio = cpu.reduce(0, +) / metal.reduce(0, +)
+        let summary = "MemoriesBench \(platform) CPU / hybrid wall time = \(ratio)x"
+        print(summary)
+        let report = XCTAttachment(string: summary)
+        report.lifetime = .keepAlways
+        add(report)
     }
 
     // MARK: Resumable rendering

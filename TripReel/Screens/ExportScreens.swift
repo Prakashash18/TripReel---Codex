@@ -1073,108 +1073,104 @@ struct RenderingScreen: View {
         ZStack {
             WarmBackground(variant: .rendering)
 
-            VStack(spacing: 0) {
-                MontageView(
-                    photos: model.activeExportPhotos,
-                    titleCards: model.activeExportTitleCards,
-                    textOverlays: model.activeExportTextOverlays,
-                    showLabels: false,
-                    look: model.montageLook,
-                    motionIntensity: model.montageMotionIntensity,
-                    secondsPerSlide: model.secondsPerPhoto
-                )
-                    .frame(width: 172, height: 230)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .shadow(color: .black.opacity(0.56), radius: 26, y: 20)
-                    .overlay {
-                        if motionAllowed {
-                            GeometryReader { proxy in
-                                LinearGradient(
-                                    colors: [.clear, TR.accent.opacity(0.34), .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 46)
-                                .blur(radius: 5)
-                                .offset(y: sweep ? proxy.size.height + 24 : -70)
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    MontageView(
+                        photos: model.activeExportPhotos,
+                        titleCards: model.activeExportTitleCards,
+                        textOverlays: model.activeExportTextOverlays,
+                        showLabels: false,
+                        look: model.montageLook,
+                        motionIntensity: model.montageMotionIntensity,
+                        secondsPerSlide: model.secondsPerPhoto
+                    )
+                        .frame(width: 172, height: 230)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .shadow(color: .black.opacity(0.56), radius: 26, y: 20)
+                        .overlay {
+                            if motionAllowed {
+                                GeometryReader { proxy in
+                                    LinearGradient(
+                                        colors: [.clear, TR.accent.opacity(0.34), .clear],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: 46)
+                                    .blur(radius: 5)
+                                    .offset(y: sweep ? proxy.size.height + 24 : -70)
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .allowsHitTesting(false)
                             }
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .allowsHitTesting(false)
                         }
-                    }
-                    .trEntrance(0, distance: 12)
+                        .trEntrance(0, distance: 12)
 
-                Text(model.exportProgressTitle)
-                    .font(TR.display(32))
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 32)
-                    .padding(.bottom, 8)
-                    .trEntrance(1, distance: 8)
-                    .contentTransition(.opacity)
-
-                Text(model.exportProgressDetail.uppercased())
-                    .font(TR.mono(11, weight: .medium))
-                    .tracking(1.1)
-                    .foregroundStyle(.white.opacity(0.72))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.72)
-                    .padding(.horizontal, 28)
-                .contentTransition(.numericText())
-                .animation(reduceMotion ? nil : TRMotion.progress, value: model.exportProgressDetail)
-
-                if case .preparingPhotos = model.exportProgressPhase {
-                    Text("Memories retries iCloud automatically before it starts encoding.")
-                        .font(TR.ui(11))
-                        .foregroundStyle(.white.opacity(0.72))
+                    Text(model.exportProgressTitle)
+                        .font(TR.display(32))
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 44)
-                        .padding(.top, 10)
-                }
+                        .padding(.top, 32)
+                        .padding(.bottom, 8)
+                        .trEntrance(1, distance: 8)
+                        .contentTransition(.opacity)
 
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.14))
-                        Capsule().fill(TR.accent).frame(width: proxy.size.width * model.renderProgress)
-                    }
-                }
-                .frame(width: 236, height: 5)
-                .padding(.top, 22)
-                .animation(reduceMotion ? nil : TRMotion.progress, value: model.renderProgress)
-
-                if model.exportPausedPercent != nil {
-                    Button("Continue now") { model.resumePausedExport() }
-                        .buttonStyle(CreamButtonStyle())
-                        .padding(.horizontal, 64)
-                        .padding(.top, 18)
-                        .accessibilityIdentifier("continue-paused-export")
-                } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
-                    Text("Low Power Mode slows exports and can pause them in the background. Turn it off to finish faster.")
-                        .font(TR.ui(12))
+                    Text(model.exportProgressDetail)
+                        .font(.body.weight(.medium))
+                        .monospacedDigit()
                         .foregroundStyle(TR.accent)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                        .padding(.top, 14)
-                }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 24)
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : TRMotion.progress, value: model.exportProgressDetail)
 
-                Text(model.exportPausedPercent != nil
-                     ? "Nothing is lost. Your finished pieces are saved on this iPhone."
-                     : (model.exportCanFinishInBackground
-                        ? "You can leave Memories while this finishes. We'll notify you when it's ready."
-                        : "Keep Memories open while this video finishes."))
-                    .font(TR.ui(11))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 48)
-                    .padding(.top, 18)
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.14))
+                            Capsule().fill(TR.accent).frame(width: proxy.size.width * model.renderProgress)
+                        }
+                    }
+                    .frame(width: 236, height: 5)
+                    .accessibilityHidden(true)
+                    .padding(.top, 22)
+                    .animation(reduceMotion ? nil : TRMotion.progress, value: model.renderProgress)
 
-                Button("Cancel export") {
-                    model.cancelRender()
+                    if model.exportPausedPercent != nil {
+                        Button("Continue now") { model.resumePausedExport() }
+                            .buttonStyle(CreamButtonStyle())
+                            .padding(.horizontal, 64)
+                            .padding(.top, 18)
+                            .accessibilityIdentifier("continue-paused-export")
+                    } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                        Text("Low Power Mode may slow things down.")
+                            .font(.subheadline)
+                            .foregroundStyle(TR.accent)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                            .padding(.top, 14)
+                    }
+
+                    Text(model.exportPausedPercent != nil
+                         ? "Tap Continue now to finish your film."
+                         : (model.exportCanFinishInBackground
+                            ? "You can leave Memories. If it pauses, reopen the app to continue."
+                            : "Keep Memories open until your film is ready."))
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 48)
+                        .padding(.top, 18)
+
+                    Button("Cancel export") {
+                        model.cancelRender()
+                    }
+                    .buttonStyle(GlassButtonStyle())
+                    .padding(.horizontal, 64)
+                    .padding(.top, 26)
                 }
-                .buttonStyle(GlassButtonStyle())
-                .padding(.horizontal, 64)
-                .padding(.top, 26)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
             }
+            .defaultScrollAnchor(.center)
         }
         .task(id: reduceMotion) {
             sweep = false

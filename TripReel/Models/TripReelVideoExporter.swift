@@ -1,5 +1,7 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
+import Metal
 import CryptoKit
 import CoreVideo
 import ImageIO
@@ -750,6 +752,10 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
     private let checkpoints: RenderCheckpointStore
     private let segmentCounter = NSLock()
     private var segmentsRendered = 0
+    private let renderMode: ExportRenderMode
+    private var metalFrames = 0
+    /// Counts only frames whose GPU submission completed. Benchmarks use a fresh exporter.
+    var renderedMetalFrameCount: Int { segmentCounter.withLock { metalFrames } }
     /// Test hook: how many pieces this exporter has actually rendered (not resumed).
     var renderedSegmentCount: Int { segmentCounter.lock(); defer { segmentCounter.unlock() }; return segmentsRendered }
     private func countRenderedSegment() { segmentCounter.lock(); segmentsRendered += 1; segmentCounter.unlock() }
@@ -758,11 +764,13 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         imageManager: PHImageManager = PHCachingImageManager(),
         frameRate: Int32 = TripReelVideoExporter.defaultFrameRate,
         prefetchNetworkPolicy: @escaping @Sendable () async -> Bool = { await PrefetchNetworkPolicy.allowsPrefetch() },
+        renderMode: ExportRenderMode = .automatic,
         checkpoints: RenderCheckpointStore = RenderCheckpointStore()
     ) {
         self.imageManager = imageManager
         self.frameRate = max(8, frameRate)
         self.prefetchNetworkPolicy = prefetchNetworkPolicy
+        self.renderMode = renderMode
         self.checkpoints = checkpoints
         checkpoints.purgeStale()
     }
@@ -1092,6 +1100,17 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         progress: @escaping @Sendable (TripReelVideoExportProgress) -> Void
     ) async throws {
         let outputSize = Self.outputSize(for: request.quality)
+        let gpu: MetalFrames?
+        if renderMode == .automatic && request.quality == .hd {
+            let gate = await MainActor.run { ExportForegroundGate() }
+            gpu = MetalFrames(gate: gate, size: outputSize)
+        } else {
+            gpu = nil
+        }
+        defer {
+            let produced = gpu?.count ?? 0
+            segmentCounter.withLock { metalFrames += produced }
+        }
         let timeline = MontageTimelineBuilder.make(
             photos: request.photos,
             titleCards: request.titleCards
@@ -1151,7 +1170,7 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
             let baseFrames = completedFrames
             do {
                 try await renderSegment(
-                    items: items, timeline: timeline, request: request, preparedMedia: preparedMedia,
+                    gpu: gpu, items: items, timeline: timeline, request: request, preparedMedia: preparedMedia,
                     photoIndices: photoIndices, carry: &carry, outputURL: attemptURL,
                     outputSize: outputSize, watchdog: watchdog,
                     onFrame: { done in reportFrames(baseFrames + done) }
@@ -1188,6 +1207,7 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
 
     /// Renders one run of whole timeline items into its own H.264 file.
     private func renderSegment(
+        gpu: MetalFrames?,
         items: Range<Int>,
         timeline: [MontageTimelineItem],
         request: TripReelVideoExportRequest,
@@ -1222,15 +1242,19 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         ]
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
+        var attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(outputSize.width),
+            kCVPixelBufferHeightKey as String: Int(outputSize.height),
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        if gpu?.gate.isOpen == true {
+            attributes[kCVPixelBufferMetalCompatibilityKey as String] = true
+            attributes[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: Any]()
+        }
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: Int(outputSize.width),
-                kCVPixelBufferHeightKey as String: Int(outputSize.height),
-                kCVPixelBufferCGImageCompatibilityKey as String: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-            ]
+            assetWriterInput: input, sourcePixelBufferAttributes: attributes
         )
         guard writer.canAdd(input) else { throw TripReelVideoExportError.cannotCreateWriter }
         writer.add(input)
@@ -1325,19 +1349,25 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
                         frame: localFrame,
                         transitionFrames: transitionFrames
                     )
-                    try Self.draw(
-                        item: item,
-                        photoImage: photoImage,
-                        previousItem: carry.previousItem,
-                        previousPhotoImage: carry.previousImage,
-                        into: pixelBuffer,
-                        outputSize: outputSize,
-                        phase: phase,
-                        photoIndex: itemPhotoIndex,
-                        previousPhotoIndex: carry.previousPhotoIndex,
-                        transitionProgress: transitionProgress,
-                        request: request
-                    )
+                    let drawn = transitionProgress == 1 && gpu?.draw(
+                        item: item, image: photoImage, index: itemPhotoIndex,
+                        phase: phase, request: request, into: pixelBuffer
+                    ) == true
+                    if !drawn {
+                        try Self.draw(
+                            item: item,
+                            photoImage: photoImage,
+                            previousItem: carry.previousItem,
+                            previousPhotoImage: carry.previousImage,
+                            into: pixelBuffer,
+                            outputSize: outputSize,
+                            phase: phase,
+                            photoIndex: itemPhotoIndex,
+                            previousPhotoIndex: carry.previousPhotoIndex,
+                            transitionProgress: transitionProgress,
+                            request: request
+                        )
+                    }
                     let presentationTime = CMTime(value: CMTimeValue(segmentFrames), timescale: frameRate)
                     try watchdog.check()
                     let appended = try writerCancellation.perform {
@@ -2796,6 +2826,22 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         }
     }
 
+    private static func imageRect(
+        _ imageSize: CGSize, in frame: CGRect, fill: Bool, scale extraScale: Double,
+        offsetX: Double = 0, offsetY: Double = 0
+    ) -> CGRect {
+        let baseScale = fill
+            ? max(frame.width / imageSize.width, frame.height / imageSize.height)
+            : min(frame.width / imageSize.width, frame.height / imageSize.height)
+        let scale = baseScale * CGFloat(max(1, extraScale))
+        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        let origin = CGPoint(
+            x: frame.midX - size.width / 2 + CGFloat(offsetX) * frame.width * 0.24,
+            y: frame.midY - size.height / 2 + CGFloat(offsetY) * frame.height * 0.24
+        )
+        return CGRect(origin: origin, size: size)
+    }
+
     private static func drawImage(
         _ image: CGImage,
         in frame: CGRect,
@@ -2807,16 +2853,9 @@ final class TripReelVideoExporter: TripReelVideoExporting, @unchecked Sendable {
         clips: Bool = false
     ) {
         let imageSize = CGSize(width: image.width, height: image.height)
-        let baseScale = fill
-            ? max(frame.width / imageSize.width, frame.height / imageSize.height)
-            : min(frame.width / imageSize.width, frame.height / imageSize.height)
-        let scale = baseScale * CGFloat(max(1, extraScale))
-        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-        let origin = CGPoint(
-            x: frame.midX - size.width / 2 + CGFloat(offsetX) * frame.width * 0.24,
-            y: frame.midY - size.height / 2 + CGFloat(offsetY) * frame.height * 0.24
+        let drawRect = imageRect(
+            imageSize, in: frame, fill: fill, scale: extraScale, offsetX: offsetX, offsetY: offsetY
         )
-        let drawRect = CGRect(origin: origin, size: size)
         let context = UIGraphicsGetCurrentContext()
         context?.saveGState()
         if clips { UIBezierPath(rect: frame).addClip() }
@@ -2991,5 +3030,164 @@ private final class VideoAssetPreparationState: @unchecked Sendable {
         lock.unlock()
         if requestID != PHInvalidImageRequestID { manager.cancelImageRequest(requestID) }
         continuation?.resume(throwing: error)
+    }
+}
+
+/// One instance per movie. Only the export task touches Core Image or the caches.
+/// A background transition permanently closes this attempt's GPU gate. A new
+/// export (or resumed export) can acquire a fresh context in the foreground.
+private final class ExportForegroundGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var allowed = true
+    private var token: NSObjectProtocol?
+
+    @MainActor init() {
+        token = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+        ) { [weak self] _ in self?.close() }
+        if UIApplication.shared.applicationState != .active { close() }
+    }
+
+    deinit {
+        if let token { NotificationCenter.default.removeObserver(token) }
+    }
+
+    func close() { lock.withLock { allowed = false } }
+    var isOpen: Bool { lock.withLock { allowed } }
+}
+
+enum ExportRenderMode: Sendable {
+    case automatic, cpu
+}
+
+extension TripReelVideoExporter {
+    /// Use the same crop, framing and movement as the UIKit path. Transitions,
+    /// title animations and postcard artwork stay on the reference renderer.
+    private final class MetalFrames {
+        let gate: ExportForegroundGate
+        let context: CIContext
+        let space: CGColorSpace
+        let bounds: CGRect
+        var count = 0
+        private var itemID: String?
+        private var cachedSource: CIImage?
+        private var decoration: CIImage?
+        private var cachedSize = CGSize.zero
+
+        init?(gate: ExportForegroundGate, size: CGSize) {
+            guard gate.isOpen, let device = MTLCreateSystemDefaultDevice(),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            self.gate = gate
+            self.space = space
+            self.bounds = CGRect(origin: .zero, size: size)
+            self.context = CIContext(mtlDevice: device, options: [
+                .cacheIntermediates: false, .workingColorSpace: space,
+                .outputColorSpace: space, .name: "Memories export"
+            ])
+        }
+
+        // UIKit measures y down from the top. CIImage measures y up from the bottom.
+        private func flip(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX, y: bounds.height - r.maxY, width: r.width, height: r.height)
+        }
+
+        private func place(_ source: CIImage, in rect: CGRect) -> CIImage {
+            let r = flip(rect)
+            let sx = r.width / source.extent.width
+            let sy = r.height / source.extent.height
+            return source.transformed(by: CGAffineTransform(
+                a: sx, b: 0, c: 0, d: sy, tx: r.minX, ty: r.minY
+            ))
+        }
+
+        func draw(item: MontageTimelineItem, image: CGImage?, index: Int, phase: Double,
+                  request: TripReelVideoExportRequest, into buffer: CVPixelBuffer) -> Bool {
+            guard gate.isOpen, case let .photo(photo) = item, let image else { return false }
+            let style = MontageFrameResolver.resolve(
+                planned: photo.frameStyle, aspectRatio: photo.aspectRatio, index: index,
+                isCustomized: photo.hasCustomFrameStyle, look: request.look, protectsPeople: photo.protectsPeople
+            )
+            guard style != .postcard else { return false }
+            let overlay = request.textOverlays.first { $0.photoID == photo.id }
+            // The text reveal moves during the first 34%. Cache only its settled state.
+            if overlay != nil && phase < 0.34 { return false }
+            let size = CGSize(width: image.width, height: image.height)
+            if itemID != photo.id || cachedSize != size {
+                cachedSource = nil
+                decoration = nil
+                itemID = photo.id
+                cachedSize = size
+            }
+            let source = cachedSource ?? CIImage(cgImage: image)
+            if !photo.isVideo { cachedSource = source }
+            let motion = TripReelVideoExporter.motionTransform(
+                for: photo.motionStyle, phase: TripReelVideoExporter.easedMotionPhase(phase),
+                intensity: photo.isVideo ? .still : request.motionIntensity, bounds: bounds
+            )
+            let frame: CGRect
+            var base = CIImage(color: CIColor(red: 0.035, green: 0.025, blue: 0.020, alpha: 1))
+                .cropped(to: bounds)
+            switch style {
+            case .fullBleed:
+                frame = bounds
+            case .portraitMatte:
+                frame = TripReelVideoExporter.aspectFitRect(
+                    imageSize: size, inside: bounds.insetBy(dx: bounds.width * 0.03, dy: bounds.height * 0.06)
+                )
+                let backdrop = TripReelVideoExporter.imageRect(size, in: bounds, fill: true, scale: 1.12)
+                let dim = place(source, in: backdrop).cropped(to: bounds).applyingFilter(
+                    "CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.42)]
+                )
+                let shade = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.35)).cropped(to: bounds)
+                base = shade.composited(over: dim.composited(over: base))
+            case .cinematic:
+                frame = CGRect(x: 0, y: bounds.height * 0.19, width: bounds.width, height: bounds.height * 0.62)
+            case .postcard:
+                return false
+            }
+            let fixed = style != .fullBleed && photo.usesAutomaticPeopleFraming
+            let rect = TripReelVideoExporter.imageRect(
+                size, in: frame, fill: style == .fullBleed,
+                scale: fixed ? 1 : photo.cropScale * motion.scale,
+                offsetX: fixed ? 0 : photo.cropOffsetX + motion.offsetX,
+                offsetY: fixed ? 0 : photo.cropOffsetY + motion.offsetY
+            )
+            var picture = place(source, in: rect).cropped(to: flip(frame)).composited(over: base)
+            if style != .fullBleed || overlay != nil {
+                if decoration == nil {
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 1
+                    format.opaque = false
+                    format.preferredRange = .standard
+                    let layer = UIGraphicsImageRenderer(size: bounds.size, format: format).image { _ in
+                        if style == .cinematic {
+                            TripReelVideoExporter.drawFilmEdges(in: bounds)
+                        } else if style == .portraitMatte {
+                            UIColor.white.withAlphaComponent(0.22).setStroke()
+                            UIBezierPath(roundedRect: frame, cornerRadius: 4).stroke()
+                        }
+                        if let overlay { TripReelVideoExporter.drawTextOverlay(overlay, bounds: bounds, phase: 1) }
+                    }
+                    guard let cg = layer.cgImage else { return false }
+                    decoration = CIImage(cgImage: cg)
+                }
+                if let decoration { picture = decoration.composited(over: picture) }
+            }
+            guard gate.isOpen else { return false }
+            do {
+                let destination = CIRenderDestination(pixelBuffer: buffer)
+                destination.colorSpace = space
+                let task = try context.startTask(toRender: picture.cropped(to: bounds), to: destination)
+                // Never append, reuse or hand off this buffer until GPU work completes.
+                _ = try task.waitUntilCompleted()
+                count += 1
+                return true
+            } catch {
+                gate.close()
+                let cause = error as NSError
+                ExportProgressWatchdog.logger.error("Switching to CPU: \(cause.domain, privacy: .public) \(cause.code)")
+                return false
+            }
+        }
     }
 }
